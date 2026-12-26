@@ -407,7 +407,7 @@ def ffprobe_video_info(path: Path) -> dict[str, Any]:
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,pix_fmt,duration:format=duration,size",
+            "stream=codec_type,codec_name,width,height,pix_fmt,color_range,duration:format=duration,size",
             "-of",
             "json",
             str(path),
@@ -933,8 +933,10 @@ def render_video(plan: ClipPlan, audio_clip: Path, output: Path) -> Path:
 
     filters: list[str] = []
     for i in range(n_needed):
+        # JPEG backgrounds decode as full-range yuvj420p. Convert to TV-range
+        # yuv420p so players and ffprobe do not keep the JPEG pixel format.
         filters.append(
-            f"[{i}:v]scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=increase,"
+            f"[{i}:v]scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=increase:out_range=tv,"
             f"crop={VIDEO_W}:{VIDEO_H},setsar=1,fps={FPS},format=yuv420p[v{i}]"
         )
 
@@ -954,7 +956,9 @@ def render_video(plan: ClipPlan, audio_clip: Path, output: Path) -> Path:
     overlay_index = n_needed
     audio_index = n_needed + 1
     filters.append(f"[{overlay_index}:v]format=rgba[ov]")
-    filters.append(f"[{last}][ov]overlay=0:0:format=auto,format=yuv420p[vout]")
+    filters.append(
+        f"[{last}][ov]overlay=0:0:format=yuv420,scale=out_range=tv,format=yuv420p[vout]"
+    )
 
     cmd += [
         "-filter_complex",
@@ -973,6 +977,8 @@ def render_video(plan: ClipPlan, audio_clip: Path, output: Path) -> Path:
         "23",
         "-pix_fmt",
         "yuv420p",
+        "-color_range",
+        "tv",
         "-c:a",
         "aac",
         "-b:a",
@@ -1014,8 +1020,12 @@ def validate_output(path: Path, plan: ClipPlan) -> None:
     audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
     if video["codec_name"] != "h264":
         raise RuntimeError(f"Unexpected video codec: {video['codec_name']}")
-    if video.get("pix_fmt") != "yuv420p":
-        raise RuntimeError(f"Unexpected pixel format: {video.get('pix_fmt')}")
+    pix_fmt = video.get("pix_fmt")
+    if pix_fmt != "yuv420p":
+        raise RuntimeError(f"Unexpected pixel format: {pix_fmt}")
+    color_range = video.get("color_range")
+    if color_range in {"pc", "jpeg", "full"}:
+        raise RuntimeError(f"Unexpected color range: {color_range}")
     if int(video["width"]) != VIDEO_W or int(video["height"]) != VIDEO_H:
         raise RuntimeError(f"Unexpected frame size: {video['width']}x{video['height']}")
     if audio["codec_name"] != "aac":
@@ -1034,7 +1044,8 @@ def validate_output(path: Path, plan: ClipPlan) -> None:
         raise RuntimeError(f"Rendered video audio is too quiet ({volume:.1f} dB)")
     log(
         f"Validated MP4: {duration:.2f}s, {size / (1024 * 1024):.2f} MB, "
-        f"{video['width']}x{video['height']} {video['codec_name']}/{audio['codec_name']}, "
+        f"{video['width']}x{video['height']} {video['codec_name']}/{audio['codec_name']} "
+        f"{video.get('pix_fmt')}/{video.get('color_range') or 'tv'}, "
         f"mean volume {volume:.1f} dB"
     )
 
