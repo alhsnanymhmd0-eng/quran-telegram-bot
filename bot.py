@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Daily Quran Telegram video bot.
 
-Selects a date-based reciter and waqf-aware passage, renders a vertical
-video with nature backgrounds, and posts it to a Telegram channel.
+Posts two clips per Asia/Riyadh day: a morning recitation by Muhammad
+Ayyub and a night recitation by a rotating reciter. Each clip is a
+waqf-aware passage rendered over nature backgrounds.
 """
 
 from __future__ import annotations
@@ -86,23 +87,28 @@ RECITERS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Ayyub and Badr appear 3x more often than the other reciters.
-ROTATION = [
+SLOTS = ("morning", "night")
+MORNING_RECITER = "ayyub"
+MORNING_CRON = "0 5 * * *"  # 08:00 Asia/Riyadh
+NIGHT_CRON = "0 18 * * *"  # 21:00 Asia/Riyadh
+SCHEDULE_TO_SLOT = {
+    MORNING_CRON: "morning",
+    NIGHT_CRON: "night",
+}
+
+# Night reciters exclude Ayyub. Badr appears every other night; the other
+# five reciters fill the remaining slots so none of them disappear.
+NIGHT_ROTATION = [
+    "badr",
     "juhani",
-    "ayyub",
     "badr",
     "baleela",
     "badr",
-    "ayyub",
     "qatami",
-    "ayyub",
     "badr",
     "ghaylan",
     "badr",
-    "ayyub",
     "mousa",
-    "ayyub",
-    "badr",
 ]
 
 FRIDAY_SPECIAL_SURAHS = [67, 78, 36, 32]  # Al-Mulk, An-Naba, Ya-Sin, As-Sajdah
@@ -288,6 +294,7 @@ EASTERN_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
 @dataclass
 class ClipPlan:
     date: str
+    slot: str
     friday: bool
     reciter_key: str
     reciter_name: str
@@ -350,6 +357,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, help="Output MP4 path")
     parser.add_argument("--date", dest="plan_date", help="Plan date YYYY-MM-DD (Asia/Riyadh)")
     parser.add_argument("--reciter", choices=sorted(RECITERS), help="Override reciter key")
+    parser.add_argument("--slot", choices=SLOTS, help="Posting slot: morning or night")
+    parser.add_argument(
+        "--schedule",
+        help="GitHub cron that triggered this run, for example '0 5 * * *'",
+    )
     parser.add_argument("--plan-only", action="store_true", help="Print the clip plan and exit")
     return parser.parse_args()
 
@@ -416,10 +428,64 @@ def ffprobe_video_info(path: Path) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def reciter_for_date(plan_date: date, override: str | None) -> str:
+def normalize_slot(value: str | None) -> str | None:
+    if value is None:
+        return None
+    slot = value.strip().lower()
+    if not slot:
+        return None
+    if slot not in SLOTS:
+        raise RuntimeError(f"Unknown slot {value!r}; expected morning or night")
+    return slot
+
+
+def slot_from_schedule(schedule: str | None) -> str | None:
+    if schedule is None:
+        return None
+    cron = " ".join(schedule.split())
+    if not cron:
+        return None
+    slot = SCHEDULE_TO_SLOT.get(cron)
+    if slot is None:
+        raise RuntimeError(f"Unknown schedule {schedule!r}")
+    return slot
+
+
+def resolve_slot(
+    explicit: str | None = None,
+    schedule: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Choose morning or night without using the wall clock.
+
+    GitHub Actions can start a scheduled job late, so the slot comes from
+    an explicit choice or from the cron that triggered the run.
+    """
+    source = env if env is not None else os.environ
+    slot = normalize_slot(explicit) or normalize_slot(source.get("QURAN_SLOT"))
+    if slot:
+        return slot
+    scheduled = slot_from_schedule(schedule) or slot_from_schedule(source.get("GITHUB_SCHEDULE"))
+    if scheduled:
+        return scheduled
+    raise RuntimeError(
+        "Slot is required. Pass --slot morning|night, set QURAN_SLOT, "
+        "or provide the GitHub schedule cron."
+    )
+
+
+def night_reciter_for_date(plan_date: date) -> str:
+    return NIGHT_ROTATION[plan_date.toordinal() % len(NIGHT_ROTATION)]
+
+
+def reciter_for_slot(plan_date: date, slot: str, override: str | None) -> str:
     if override:
         return override
-    return ROTATION[plan_date.toordinal() % len(ROTATION)]
+    if slot == "morning":
+        return MORNING_RECITER
+    if slot == "night":
+        return night_reciter_for_date(plan_date)
+    raise RuntimeError(f"Unknown slot {slot!r}")
 
 
 def is_friday(plan_date: date, force: bool) -> bool:
@@ -644,27 +710,52 @@ def find_clips_in_surah(
     return found
 
 
-def daily_surah_order(plan_date: date) -> list[int]:
+def daily_surah_order(plan_date: date, slot: str = "morning") -> list[int]:
     # Rotate through the mushaf, visiting shorter surahs first so complete
     # recitations that already fit 30–60s are considered early.
     short = list(range(87, 115)) + [1, 78, 67, 55, 56, 36]
     rest = [n for n in range(1, 115) if n not in short]
     ordered = short + rest
     shift = plan_date.toordinal() % len(ordered)
+    if slot == "night":
+        shift = (shift + len(ordered) // 2) % len(ordered)
     return ordered[shift:] + ordered[:shift]
 
 
-def choose_daily_clip(plan_date: date, reciter_key: str) -> dict[str, Any]:
+def clip_identity(clip: dict[str, Any]) -> tuple[int, int, int]:
+    return int(clip["surah"]), int(clip["start_ayah"]), int(clip["end_ayah"])
+
+
+def passages_overlap(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    if int(left["surah"]) != int(right["surah"]):
+        return False
+    return not (
+        int(left["end_ayah"]) < int(right["start_ayah"])
+        or int(right["end_ayah"]) < int(left["start_ayah"])
+    )
+
+
+def choose_daily_clip(
+    plan_date: date,
+    reciter_key: str,
+    slot: str = "morning",
+    exclude_clip: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     target_lo, target_hi = 30.0, 60.0
     best: dict[str, Any] | None = None
     examined = 0
-    for surah in daily_surah_order(plan_date):
+    exclude_surah = int(exclude_clip["surah"]) if exclude_clip else None
+    for surah in daily_surah_order(plan_date, slot):
+        if exclude_surah is not None and surah == exclude_surah:
+            continue
         try:
             intro, ayahs = load_timings(reciter_key, surah)
         except Exception as exc:
             log(f"Skipping surah {surah}: {exc}")
             continue
         clips = find_clips_in_surah(surah, intro, ayahs, target_lo, target_hi)
+        if exclude_clip is not None:
+            clips = [clip for clip in clips if not passages_overlap(clip, exclude_clip)]
         examined += 1
         if clips:
             candidate = clips[0]
@@ -678,9 +769,13 @@ def choose_daily_clip(plan_date: date, reciter_key: str) -> dict[str, Any]:
         return best
 
     # Relax the window rather than fail the daily post.
-    for surah in daily_surah_order(plan_date)[:30]:
+    for surah in daily_surah_order(plan_date, slot)[:30]:
+        if exclude_surah is not None and surah == exclude_surah:
+            continue
         intro, ayahs = load_timings(reciter_key, surah)
         clips = find_clips_in_surah(surah, intro, ayahs, 25.0, 70.0)
+        if exclude_clip is not None:
+            clips = [clip for clip in clips if not passages_overlap(clip, exclude_clip)]
         if clips:
             return clips[0]
     raise RuntimeError("Unable to find a daily clip in the 30–60s window")
@@ -725,12 +820,37 @@ def choose_friday_clip(plan_date: date, reciter_key: str) -> dict[str, Any]:
     return pick
 
 
-def build_plan(plan_date: date, reciter_key: str, friday: bool) -> ClipPlan:
-    clip = choose_friday_clip(plan_date, reciter_key) if friday else choose_daily_clip(plan_date, reciter_key)
+def morning_reference_clip(plan_date: date, friday: bool) -> dict[str, Any]:
+    if friday:
+        return choose_friday_clip(plan_date, MORNING_RECITER)
+    return choose_daily_clip(plan_date, MORNING_RECITER, slot="morning")
+
+
+def build_plan(
+    plan_date: date,
+    reciter_key: str,
+    friday: bool,
+    slot: str = "morning",
+) -> ClipPlan:
+    if slot == "night":
+        morning_friday = is_friday(plan_date, False)
+        exclude_clip = morning_reference_clip(plan_date, morning_friday)
+        clip = choose_daily_clip(
+            plan_date,
+            reciter_key,
+            slot="night",
+            exclude_clip=exclude_clip,
+        )
+        friday = False
+    elif friday:
+        clip = choose_friday_clip(plan_date, reciter_key)
+    else:
+        clip = choose_daily_clip(plan_date, reciter_key, slot="morning")
     reciter = RECITERS[reciter_key]
     surah = int(clip["surah"])
     return ClipPlan(
         date=plan_date.isoformat(),
+        slot=slot,
         friday=friday,
         reciter_key=reciter_key,
         reciter_name=reciter["name"],
@@ -922,6 +1042,8 @@ def render_video(plan: ClipPlan, audio_clip: Path, output: Path) -> Path:
         n_needed += 1
 
     start_idx = date.fromisoformat(plan.date).toordinal() % len(backgrounds)
+    if plan.slot == "night":
+        start_idx = (start_idx + 7) % len(backgrounds)
     chosen = [backgrounds[(start_idx + i) % len(backgrounds)] for i in range(n_needed)]
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1106,14 +1228,15 @@ def main() -> int:
         raise RuntimeError("ffmpeg and ffprobe are required")
 
     plan_date = date.fromisoformat(args.plan_date) if args.plan_date else riyadh_today()
-    friday = is_friday(plan_date, args.friday)
-    reciter_key = reciter_for_date(plan_date, args.reciter)
+    slot = resolve_slot(explicit=args.slot, schedule=args.schedule)
+    friday = slot == "morning" and is_friday(plan_date, args.friday)
+    reciter_key = reciter_for_slot(plan_date, slot, args.reciter)
     log(
-        f"Planning {plan_date.isoformat()} "
+        f"Planning {plan_date.isoformat()} {slot} "
         f"({'Friday' if friday else 'daily'}) reciter={reciter_key}"
     )
 
-    plan = build_plan(plan_date, reciter_key, friday)
+    plan = build_plan(plan_date, reciter_key, friday, slot=slot)
     audio_path = download_audio(reciter_key, plan.surah)
     plan = refine_plan_with_audio(plan, audio_path)
     log(json.dumps(asdict(plan), ensure_ascii=False, indent=2))
@@ -1121,7 +1244,7 @@ def main() -> int:
     if args.plan_only:
         return 0
 
-    output = args.output or (OUT_DIR / f"quran_{plan.date}_{plan.reciter_key}.mp4")
+    output = args.output or (OUT_DIR / f"quran_{plan.date}_{plan.slot}_{plan.reciter_key}.mp4")
     audio_clip = CACHE_DIR / "clip.wav"
     extract_audio_clip(audio_path, plan, audio_clip)
     render_video(plan, audio_clip, output)

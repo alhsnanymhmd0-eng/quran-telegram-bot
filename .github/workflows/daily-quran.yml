@@ -4,7 +4,18 @@ on:
   schedule:
     # 08:00 Asia/Riyadh (UTC+3, no DST)
     - cron: "0 5 * * *"
+    # 21:00 Asia/Riyadh (UTC+3, no DST)
+    - cron: "0 18 * * *"
   workflow_dispatch:
+    inputs:
+      slot:
+        description: Posting slot (morning 08:00 or night 21:00 Asia/Riyadh)
+        required: true
+        default: morning
+        type: choice
+        options:
+          - morning
+          - night
 
 jobs:
   post-daily-video:
@@ -27,8 +38,28 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Resolve posting slot
+        id: slot
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_SLOT: ${{ github.event.inputs.slot }}
+        run: |
+          python - <<'PY'
+          import os
+          from bot import resolve_slot
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          explicit = os.environ.get("INPUT_SLOT") if event_name == "workflow_dispatch" else None
+          schedule = os.environ.get("GITHUB_SCHEDULE") or None
+          slot = resolve_slot(explicit=explicit, schedule=schedule, env={})
+          print(f"Resolved slot: {slot} (event={event_name or 'unknown'}, schedule={schedule or 'none'})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"slot={slot}\n")
+          PY
+
       - name: Generate and post daily Quran video
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: python bot.py
+        run: python bot.py --slot "${{ steps.slot.outputs.slot }}"
